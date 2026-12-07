@@ -1,5 +1,5 @@
 import { QueryFunctionContext, useSuspenseInfiniteQuery } from '@tanstack/react-query';
-import { Suspense, useCallback, useMemo, useRef } from 'react';
+import { Suspense, useCallback, useMemo } from 'react';
 
 import { api } from '/@/renderer/api';
 import { queryKeys } from '/@/renderer/api/query-keys';
@@ -29,6 +29,22 @@ import { ItemListKey } from '/@/shared/types/types';
 // an explicit seed filter, paginated random lists (explore, rediscover) get
 // re-permuted between pages, producing missing chunks and repeated content.
 // Passing a stable seed makes the random order deterministic across pages.
+// The seeds live in a module-level map (keyed by query key) so they survive
+// carousel remounts: the query cache outlives the component, and a fresh seed
+// on remount would mix permutations between cached and newly fetched pages.
+const seededRandomValues = new Map<string, string>();
+
+const getSeededRandomValue = (cacheKey: string) => {
+    let seed = seededRandomValues.get(cacheKey);
+
+    if (!seed) {
+        seed = randomString(16);
+        seededRandomValues.set(cacheKey, seed);
+    }
+
+    return seed;
+};
+
 const usesSeededRandom = (serverType: ServerType | undefined, sortBy: AlbumListSort) =>
     serverType === ServerType.NAVIDROME && sortBy === AlbumListSort.RANDOM;
 
@@ -82,9 +98,11 @@ const BaseAlbumInfiniteCarousel = (props: AlbumCarouselProps & { rows: DataRow[]
     } = props;
 
     const server = useCurrentServer();
+    const serverId = useCurrentServerId();
     const seedRandom = usesSeededRandom(server?.type, sortBy);
 
-    const seedRef = useRef<null | string>(null);
+    // Seed store key: stable across remounts, unique per carousel
+    const seedCacheKey = JSON.stringify([serverId, sortBy, sortOrder, additionalQuery]);
 
     const {
         data: albums,
@@ -92,16 +110,24 @@ const BaseAlbumInfiniteCarousel = (props: AlbumCarouselProps & { rows: DataRow[]
         hasNextPage,
         isFetchingNextPage,
         refetch,
-    } = useAlbumListInfinite(sortBy, sortOrder, 20, additionalQuery, queryKey, seedRandom, seedRef);
+    } = useAlbumListInfinite(
+        sortBy,
+        sortOrder,
+        20,
+        additionalQuery,
+        queryKey,
+        seedRandom,
+        seedCacheKey,
+    );
 
     const handleRefresh = useCallback(() => {
         // Re-roll the seeded random order when refreshing the carousel
-        if (seedRandom && seedRef.current) {
-            seedRef.current = randomString(16);
+        if (seedRandom) {
+            seededRandomValues.set(seedCacheKey, randomString(16));
         }
 
         refetch();
-    }, [refetch, seedRandom, seedRef]);
+    }, [refetch, seedRandom, seedCacheKey]);
 
     const controls = useDefaultItemListControls();
 
@@ -218,7 +244,7 @@ function useAlbumListInfinite(
     additionalQuery?: Partial<Omit<AlbumListQuery, 'startIndex'>>,
     overrideQueryKey?: QueryFunctionContext['queryKey'],
     seedRandom?: boolean,
-    seedRef?: React.RefObject<null | string>,
+    seedCacheKey?: string,
 ) {
     const serverId = useCurrentServerId();
 
@@ -240,9 +266,7 @@ function useAlbumListInfinite(
         },
         initialPageParam: '0',
         queryFn: ({ pageParam, signal }) => {
-            const seed = seedRandom
-                ? (seedRef?.current ?? (seedRef ? (seedRef.current = randomString(16)) : null))
-                : null;
+            const seed = seedRandom && seedCacheKey ? getSeededRandomValue(seedCacheKey) : null;
 
             return api.controller.getAlbumList({
                 apiClientProps: { serverId, signal },
